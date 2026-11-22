@@ -1,0 +1,26 @@
+{
+  "name": "magpie-codex-peer-bridge",
+  "version": "0.1.0",
+  "description": "Magpie all-in-one plugin for Codex: cross-thread MCP bridge (list/read/wait/send across local & remote SSH hosts) + agy-cli gateway middleware (drops noisy codex_apps connector tools to keep exec_command/apply_patch within agy's 20k tool budget).",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "magpie": {
+    "middleware": "./drop-codex-apps-for-agy.middleware.js"
+  },
+  "files": [
+    "index.mjs",
+    "drop-codex-apps-for-agy.middleware.js",
+    "README.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "codex",
+    "mcp",
+    "middleware"
+  ],
+  "license": "MIT"
+}

@@ -12,7 +12,7 @@ All-in-one [Magpie](https://github.com/yetone/magpie) plugin for Codex workflows
 ## Install
 
 ```sh
-magpie plugin add git+https://github.com/<owner>/magpie-codex-peer-bridge.git
+magpie plugin add git+https://github.com/vtars/magpie-codex-peer-bridge.git
 ```
 
 Installed via Git URL, Magpie automatically syncs and installs this plugin on every machine sharing your WebDAV / S3 / GitHub sync.

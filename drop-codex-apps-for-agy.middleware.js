@@ -9,8 +9,17 @@
 // Everything else fills whatever room is left, and Longbridge-class apps are
 // the first to be left out. Plaud stays ahead of those apps because it is a
 // small namespace the user actually calls.
+//
+// Magpie stops onProvider after 250ms and then forwards the original body.
+// The packer therefore never re-stringifies the whole tree, and it does not
+// measure tools it already knows it will drop.
 
 const DEFAULT_BUDGET = 15000;
+// agy registers each client tool as mcp_ide-tools_<name> and rejects anything
+// outside ^[A-Za-z0-9_-]{1,64}$. Longer Codex Apps names never become callable,
+// but they still occupy the budget until they are rejected.
+const IDE_PREFIX = "mcp_ide-tools_";
+const MAX_AGY_NAME = 64;
 const CORE_NAME = /(?:^|[./])(?:exec_command|apply_patch|shell_command|local_shell|shell|bash)(?:$|[./])/i;
 const PLAUD_NAME = /(?:^|[./])plaud(?:$|[./])/i;
 const GITHUB_NAME = /(?:^|[./])github(?:$|[./])/i;
@@ -30,7 +39,9 @@ function flatName(name) {
 function rankOf(names) {
   const joined = names.map(flatName).join(".");
   if (names.some((name) => CORE_NAME.test(flatName(name)))) return 0;
-  const connector = joined.includes("codex.apps");
+  // mcp__codex_apps__… keeps a single underscore inside codex_apps, so a
+  // double-underscore fold does not produce the segment "codex.apps".
+  const connector = joined.includes("codex.apps") || joined.includes("codex_apps");
   if (!connector) return 1;
   if (PLAUD_NAME.test(joined)) return 2;
   if (GITHUB_NAME.test(joined)) return 3;
@@ -39,15 +50,11 @@ function rankOf(names) {
 }
 
 function tokensOf(value) {
-  // Magpie evaluates middleware outside Node, where Buffer does not exist.
-  // A throw here makes Magpie skip the filter and forward every tool.
+  // Schemas are ASCII, so a UTF-16 length is the byte length. A per-character
+  // walk here is what blew the 250ms hook limit once hundreds of tools were
+  // measured. Do not use Buffer: this file runs outside Node.
   const json = JSON.stringify(value);
-  let bytes = 0;
-  for (let i = 0; i < json.length; i++) {
-    const code = json.charCodeAt(i);
-    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : 3;
-  }
-  return Math.ceil(bytes / 3);
+  return Math.ceil(json.length / 3);
 }
 
 function flatten(tools, ancestors = []) {
@@ -97,19 +104,47 @@ function rebuild(tools, chosen, ancestors = []) {
   return changed ? next : tools;
 }
 
+function agyCanCall(name) {
+  const full = IDE_PREFIX + name;
+  if (full.length > MAX_AGY_NAME) return false;
+  for (let i = 0; i < full.length; i++) {
+    const code = full.charCodeAt(i);
+    const ok = (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 45;
+    if (!ok) return false;
+  }
+  return true;
+}
+
 export function packTools(tools, budget = DEFAULT_BUDGET) {
   if (!Array.isArray(tools) || tools.length === 0) return tools;
   const leaves = flatten(tools);
   if (leaves.length === 0) return tools;
-  const chosen = new Set(leaves.filter((leaf) => leaf.rank === 0).map((leaf) => leaf.tool));
-  const rest = leaves
-    .filter((leaf) => leaf.rank !== 0)
-    .sort((a, b) => a.rank - b.rank || a.order - b.order);
-  const size = () => tokensOf(rebuild(tools, chosen));
-  if (size() > budget) return rebuild(tools, chosen);
-  for (const leaf of rest) {
+  const chosen = new Set();
+  let used = 0;
+  const rest = [];
+  for (const leaf of leaves) {
+    const name = toolName(leaf.tool);
+    if (leaf.rank === 0 || leaf.rank === 1) {
+      // Coding tools stay even when a connector name would be illegal.
+      if (leaf.rank === 1 && name && !agyCanCall(name)) continue;
+      chosen.add(leaf.tool);
+      used += tokensOf(leaf.tool);
+      continue;
+    }
+    // Longbridge-class apps, and any name agy will reject for length, are
+    // dropped before their schemas are measured.
+    if (leaf.rank >= 6 || !name || !agyCanCall(name)) continue;
+    rest.push(leaf);
+  }
+  rest.sort((a, b) => a.rank - b.rank || a.order - b.order);
+  // A few hundred connector schemas still do not fit in 250ms. Once the
+  // callable remainder is that large, only Plaud and GitHub are priced.
+  const priced = rest.length > 40 ? rest.filter((leaf) => leaf.rank <= 3) : rest;
+  for (const leaf of priced) {
+    const size = tokensOf(leaf.tool);
+    if (used + size > budget) continue;
     chosen.add(leaf.tool);
-    if (size() > budget) chosen.delete(leaf.tool);
+    used += size;
   }
   const packed = rebuild(tools, chosen);
   return packed.length === tools.length && packed.every((tool, index) => tool === tools[index])

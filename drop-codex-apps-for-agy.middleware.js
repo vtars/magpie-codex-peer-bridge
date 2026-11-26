@@ -1,5 +1,7 @@
-// Keep agy-cli inside its 20,000-token tool budget without letting connector
-// apps push out the tools a coding turn needs.
+// Keep a Codex turn on agy-cli inside its 20,000-token tool budget without
+// letting connector apps push out Codex's own tools. DeepSeek Harness and
+// every other client are left untouched: their tools are not Codex's, and
+// rewriting them drops the parameter schemas agy needs.
 //
 // agy lists every tool it was given and, past the budget, drops whole tools
 // with the largest schemas first. exec_command is one of those, so a Codex
@@ -174,7 +176,9 @@ function adaptTool(tool) {
     if (nested.some((child, index) => child !== tool.tools[index])) next = { ...tool, tools: nested };
   }
   const type = typeof next.type === "string" ? next.type : "";
-  if (next.function?.name || magpieForwards(type)) return next;
+  // An Anthropic tool (DSH) carries its schema in input_schema and often has
+  // no type. Rewriting it into a custom tool leaves only toolSummary.
+  if (next.function?.name || next.input_schema || next.parameters || next.inputSchema || next.function?.parameters || magpieForwards(type)) return next;
   const name = toolName(next) || type;
   if (!name) return next;
   return {
@@ -211,15 +215,77 @@ function treeHas(tools, pattern) {
   return found;
 }
 
+function isHarnessTool(tool) {
+  // DeepSeek Harness sends Anthropic tools: a name plus input_schema, and
+  // no Responses type. Codex's own tools are function, custom or namespace.
+  return !!tool?.input_schema && !tool.type && !tool.function;
+}
+
+function withoutHarnessTools(tools) {
+  if (!Array.isArray(tools)) return tools;
+  let changed = false;
+  const next = [];
+  for (const tool of tools) {
+    if (!tool || typeof tool !== "object") {
+      next.push(tool);
+      continue;
+    }
+    if (Array.isArray(tool.tools) && tool.tools.length) {
+      const nested = withoutHarnessTools(tool.tools);
+      if (nested !== tool.tools) {
+        changed = true;
+        if (nested.length) next.push({ ...tool, tools: nested });
+      } else {
+        next.push(tool);
+      }
+      continue;
+    }
+    if (isHarnessTool(tool)) {
+      changed = true;
+      continue;
+    }
+    next.push(tool);
+  }
+  return changed ? next : tools;
+}
+
 function prepareTools(tools, state) {
   if (!Array.isArray(tools)) return tools;
-  const adapted = tools.map(adaptTool);
-  let next = adapted.every((tool, index) => tool === tools[index]) ? tools : adapted;
+  const own = withoutHarnessTools(tools);
+  const adapted = own.map(adaptTool);
+  let next = adapted.length === own.length && adapted.every((tool, index) => tool === own[index]) ? own : adapted;
   if (state.wantPatch && !state.injected && treeHas(next, SHELL_NAME) && !treeHas(next, PATCH_NAME)) {
     next = next.concat([PATCH_TOOL]);
     state.injected = true;
   }
   return packTools(next, state.budget);
+}
+
+function looksLikeCodex(tools) {
+  let found = false;
+  eachLeaf(tools, (tool, names) => {
+    if (found) return;
+    const blob = names.join(" ");
+    if (/exec_command|write_stdin|apply_patch|codex_apps/i.test(blob)) found = true;
+    if (tool?.type === "custom" && toolName(tool) === "apply_patch") found = true;
+  });
+  return found;
+}
+
+function clientOf(ctx, body) {
+  const agent = String(ctx?.agent || ctx?.caller?.agent || "").trim().toLowerCase();
+  if (agent === "codex" || agent.startsWith("codex-") || agent.startsWith("codex/")) return "codex";
+  if (agent === "dsh" || agent.startsWith("dsh-") || agent.includes("harness")) return "dsh";
+  if (agent) return agent;
+  const trees = [];
+  if (Array.isArray(body?.tools)) trees.push(body.tools);
+  if (Array.isArray(body?.input)) {
+    for (const item of body.input) {
+      if (item && typeof item === "object" && Array.isArray(item.tools)) trees.push(item.tools);
+    }
+  }
+  if (trees.some((tools) => looksLikeCodex(tools))) return "codex";
+  return "other";
 }
 
 function budgetOf(ctx) {
@@ -230,6 +296,9 @@ function budgetOf(ctx) {
 export function onProvider(body, ctx) {
   if (ctx?.provider?.id !== "agy-cli") return;
   if (!body || typeof body !== "object") return;
+  // Magpie sets ctx.agent from the caller's User-Agent: codex, or dsh for
+  // DeepSeek Harness. Only Codex has the Apps dump that crowds out its shell.
+  if (clientOf(ctx, body) !== "codex") return;
 
   const budget = budgetOf(ctx);
   const trees = [];

@@ -1,31 +1,20 @@
-// Filter noisy ChatGPT/Codex Apps connector tools when routing to agy-cli,
-// so they do not exhaust agy's 20,000-token MCP tool budget and evict core
-// coding tools like exec_command and apply_patch.
+// Keep agy-cli inside its 20,000-token tool budget without letting connector
+// apps push out the tools a coding turn needs.
 //
-// Plaud is installed in Codex as the deferred namespace mcp__codex_apps__plaud
-// (plaud.list_files / get_file / get_transcript / get_note). Keep that
-// namespace and its tools. Dropping the whole codex_apps group leaves the
-// model with plugin metadata and no way to fetch a recording.
+// agy lists every tool it was given and, past the budget, drops whole tools
+// with the largest schemas first. exec_command is one of those, so a Codex
+// Apps dump (Longbridge alone is dozens of tools) removes the shell.
+//
+// Tools are packed in priority order. Core coding tools are always sent.
+// Everything else fills whatever room is left, and Longbridge-class apps are
+// the first to be left out. Plaud stays ahead of those apps because it is a
+// small namespace the user actually calls.
 
-const DEFAULT_PREFIXES = ["mcp__codex_apps__"];
-const DEFAULT_NAMESPACES = ["codex_apps"];
-const KEEP_NAME = /(?:^|[_.\/])plaud(?:$|[_.\/])/i;
-
-function getPrefixes(ctx) {
-  const custom = ctx?.options?.prefixes;
-  if (Array.isArray(custom) && custom.length > 0) {
-    return custom.filter((p) => typeof p === "string" && p.length > 0);
-  }
-  return DEFAULT_PREFIXES;
-}
-
-function getNamespaces(ctx) {
-  const custom = ctx?.options?.namespaces;
-  if (Array.isArray(custom) && custom.length > 0) {
-    return custom.filter((n) => typeof n === "string" && n.length > 0);
-  }
-  return DEFAULT_NAMESPACES;
-}
+const DEFAULT_BUDGET = 15000;
+const CORE_NAME = /(?:^|[./])(?:exec_command|apply_patch|shell_command|local_shell|shell|bash)(?:$|[./])/i;
+const PLAUD_NAME = /(?:^|[./])plaud(?:$|[./])/i;
+const GITHUB_NAME = /(?:^|[./])github(?:$|[./])/i;
+const BULK_NAME = /(?:^|[./])(?:longbridge|figma|gmail|google_calendar|google_contacts|google_drive|notion|higgsfield)(?:$|[./])/i;
 
 function toolName(tool) {
   if (!tool || typeof tool !== "object") return "";
@@ -34,63 +23,110 @@ function toolName(tool) {
   return "";
 }
 
-function isKept(name) {
-  return KEEP_NAME.test(name.replaceAll("__", "."));
+function flatName(name) {
+  return String(name || "").replaceAll("__", ".").toLowerCase();
 }
 
-function containsKept(tool) {
-  if (isKept(toolName(tool))) return true;
-  return Array.isArray(tool?.tools) && tool.tools.some(containsKept);
+function rankOf(names) {
+  const joined = names.map(flatName).join(".");
+  if (names.some((name) => CORE_NAME.test(flatName(name)))) return 0;
+  const connector = joined.includes("codex.apps");
+  if (!connector) return 1;
+  if (PLAUD_NAME.test(joined)) return 2;
+  if (GITHUB_NAME.test(joined)) return 3;
+  if (BULK_NAME.test(joined)) return 6;
+  return 4;
 }
 
-function filterTool(tool, prefixes, namespaces) {
-  if (!tool || typeof tool !== "object") return tool;
-  const name = toolName(tool);
-  // Plaud's own namespace (mcp__codex_apps__plaud) and its tools stay whole.
-  if (isKept(name)) return tool;
-
-  const dropSelf = (tool.type === "namespace" && namespaces.includes(name))
-    || prefixes.some((prefix) => name.startsWith(prefix));
-
-  if (!Array.isArray(tool.tools)) return dropSelf ? null : tool;
-
-  const filtered = filterToolList(tool.tools, prefixes, namespaces);
-  if (dropSelf) {
-    // A connector namespace such as mcp__codex_apps__github keeps short child
-    // names (list_repos). Those children are still that connector. Keep a
-    // dropped namespace only when a descendant is Plaud.
-    const kept = filtered.filter(containsKept);
-    if (kept.length === 0) return null;
-    return { ...tool, tools: kept };
-  }
-  if (filtered !== tool.tools) return { ...tool, tools: filtered };
-  return tool;
+function tokensOf(value) {
+  const bytes = Buffer.byteLength(JSON.stringify(value));
+  return Math.ceil(bytes / 3);
 }
 
-function filterToolList(tools, prefixes, namespaces) {
+function flatten(tools, ancestors = []) {
+  const leaves = [];
+  let order = 0;
+  const visit = (tool, names) => {
+    const name = toolName(tool);
+    const nextNames = name ? [...names, name] : names;
+    if (Array.isArray(tool?.tools) && tool.tools.length) {
+      for (const child of tool.tools) visit(child, nextNames);
+      return;
+    }
+    leaves.push({
+      tool,
+      names: nextNames,
+      rank: rankOf(nextNames),
+      order: order++,
+    });
+  };
+  for (const tool of tools) visit(tool, ancestors);
+  return leaves;
+}
+
+function rebuild(tools, chosen, ancestors = []) {
   let changed = false;
   const next = [];
   for (const tool of tools) {
-    const filtered = filterTool(tool, prefixes, namespaces);
-    if (filtered !== tool) changed = true;
-    if (filtered) next.push(filtered);
+    const name = toolName(tool);
+    const names = name ? [...ancestors, name] : ancestors;
+    if (Array.isArray(tool?.tools) && tool.tools.length) {
+      const children = rebuild(tool.tools, chosen, names);
+      if (children.length === 0) {
+        changed = true;
+        continue;
+      }
+      if (children !== tool.tools) {
+        changed = true;
+        next.push({ ...tool, tools: children });
+      } else {
+        next.push(tool);
+      }
+      continue;
+    }
+    if (chosen.has(tool)) next.push(tool);
+    else changed = true;
   }
   return changed ? next : tools;
+}
+
+export function packTools(tools, budget = DEFAULT_BUDGET) {
+  if (!Array.isArray(tools) || tools.length === 0) return tools;
+  const leaves = flatten(tools);
+  if (leaves.length === 0) return tools;
+  const chosen = new Set(leaves.filter((leaf) => leaf.rank === 0).map((leaf) => leaf.tool));
+  const rest = leaves
+    .filter((leaf) => leaf.rank !== 0)
+    .sort((a, b) => a.rank - b.rank || a.order - b.order);
+  const size = () => tokensOf(rebuild(tools, chosen));
+  if (size() > budget) return rebuild(tools, chosen);
+  for (const leaf of rest) {
+    chosen.add(leaf.tool);
+    if (size() > budget) chosen.delete(leaf.tool);
+  }
+  const packed = rebuild(tools, chosen);
+  return packed.length === tools.length && packed.every((tool, index) => tool === tools[index])
+    ? tools
+    : packed;
+}
+
+function budgetOf(ctx) {
+  const raw = Number(ctx?.options?.budget);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_BUDGET;
 }
 
 export function onProvider(body, ctx) {
   if (ctx?.provider?.id !== "agy-cli") return;
   if (!body || typeof body !== "object") return;
 
-  const prefixes = getPrefixes(ctx);
-  const namespaces = getNamespaces(ctx);
+  const budget = budgetOf(ctx);
   let changed = false;
   const out = { ...body };
 
   if (Array.isArray(body.tools)) {
-    const filtered = filterToolList(body.tools, prefixes, namespaces);
-    if (filtered !== body.tools) {
-      out.tools = filtered;
+    const packed = packTools(body.tools, budget);
+    if (packed !== body.tools) {
+      out.tools = packed;
       changed = true;
     }
   }
@@ -99,10 +135,10 @@ export function onProvider(body, ctx) {
     let inputChanged = false;
     const mapped = body.input.map((item) => {
       if (!item || typeof item !== "object" || !Array.isArray(item.tools)) return item;
-      const filtered = filterToolList(item.tools, prefixes, namespaces);
-      if (filtered === item.tools) return item;
+      const packed = packTools(item.tools, budget);
+      if (packed === item.tools) return item;
       inputChanged = true;
-      return { ...item, tools: filtered };
+      return { ...item, tools: packed };
     });
     if (inputChanged) {
       out.input = mapped;

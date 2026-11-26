@@ -7,7 +7,7 @@ All-in-one [Magpie](https://github.com/yetone/magpie) plugin for Codex workflows
    - `read_thread`: read recent turns and running/idle status directly from rollout JSONL.
    - `wait_threads`: poll threads until idle or timeout (up to 45s per call).
    - `send_message_to_thread`: send messages to any existing local or remote thread (prefers `~/.codex/ipc/ipc.sock` for live Codex Desktop UI sync; falls back to `~/.codex/app-server-control/app-server-control.sock`).
-2. **`agy-cli` tool-budget middleware (`drop-codex-apps-for-agy.middleware.js`)** — drops `mcp__codex_apps__*` connector tools only when routing to `agy-cli`, preventing them from exhausting `agy`'s 20,000-token MCP tool budget and evicting `exec_command` / `apply_patch`. The Plaud namespace (`mcp__codex_apps__plaud` and its `list_files` / `get_file` / `get_transcript` / `get_note` tools) is kept.
+2. **`agy-cli` tool-budget middleware (`drop-codex-apps-for-agy.middleware.js`)** — when routing to `agy-cli`, packs tools into agy's 20,000-token budget by priority. `exec_command` and `apply_patch` are always sent. Plaud and GitHub fill the remaining room next. Longbridge, Figma, Gmail and the other bulky Codex Apps connectors are last and are dropped when the budget is full.
 
 ## Install
 

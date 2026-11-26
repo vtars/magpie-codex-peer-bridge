@@ -5,10 +5,10 @@
 // with the largest schemas first. exec_command is one of those, so a Codex
 // Apps dump (Longbridge alone is dozens of tools) removes the shell.
 //
-// Tools are packed in priority order. Core coding tools are always sent.
-// Everything else fills whatever room is left, and Longbridge-class apps are
-// the first to be left out. Plaud stays ahead of those apps because it is a
-// small namespace the user actually calls.
+// Tools are packed in priority order. Every Codex native tool — the shell,
+// apply_patch, threads, goals, collaboration, and anything else that is not
+// a Codex Apps connector — is kept, ahead of every connector. Plaud and
+// GitHub fill whatever room is left. Longbridge-class apps go last.
 //
 // Magpie stops onProvider after 250ms and then forwards the original body.
 // The packer therefore never re-stringifies the whole tree, and it does not
@@ -20,7 +20,8 @@ const DEFAULT_BUDGET = 15000;
 // but they still occupy the budget until they are rejected.
 const IDE_PREFIX = "mcp_ide-tools_";
 const MAX_AGY_NAME = 64;
-const CORE_NAME = /(?:^|[./])(?:exec_command|apply_patch|shell_command|local_shell|shell|bash)(?:$|[./])/i;
+const SHELL_NAME = /(?:^|[./])(?:exec_command|write_stdin|shell_command|local_shell|shell|bash)(?:$|[./])/i;
+const PATCH_NAME = /(?:^|[./])apply_patch(?:$|[./])/i;
 const PLAUD_NAME = /(?:^|[./])plaud(?:$|[./])/i;
 const GITHUB_NAME = /(?:^|[./])github(?:$|[./])/i;
 const BULK_NAME = /(?:^|[./])(?:longbridge|figma|gmail|google_calendar|google_contacts|google_drive|notion|higgsfield)(?:$|[./])/i;
@@ -38,11 +39,11 @@ function flatName(name) {
 
 function rankOf(names) {
   const joined = names.map(flatName).join(".");
-  if (names.some((name) => CORE_NAME.test(flatName(name)))) return 0;
   // mcp__codex_apps__… keeps a single underscore inside codex_apps, so a
   // double-underscore fold does not produce the segment "codex.apps".
+  // Anything that is not one of those connectors is a Codex native tool.
   const connector = joined.includes("codex.apps") || joined.includes("codex_apps");
-  if (!connector) return 1;
+  if (!connector) return 0;
   if (PLAUD_NAME.test(joined)) return 2;
   if (GITHUB_NAME.test(joined)) return 3;
   if (BULK_NAME.test(joined)) return 6;
@@ -124,9 +125,7 @@ export function packTools(tools, budget = DEFAULT_BUDGET) {
   const rest = [];
   for (const leaf of leaves) {
     const name = toolName(leaf.tool);
-    if (leaf.rank === 0 || leaf.rank === 1) {
-      // Coding tools stay even when a connector name would be illegal.
-      if (leaf.rank === 1 && name && !agyCanCall(name)) continue;
+    if (leaf.rank === 0) {
       chosen.add(leaf.tool);
       used += tokensOf(leaf.tool);
       continue;
@@ -152,6 +151,77 @@ export function packTools(tools, budget = DEFAULT_BUDGET) {
     : packed;
 }
 
+// Magpie only forwards function, custom, namespace, tool_search and web_search.
+// Codex also sends freeform tools (apply_patch) under other types. Those are
+// rewritten to custom tools, which Magpie offers as a function and turns back
+// into the custom_tool_call Codex runs.
+const PATCH_TOOL = {
+  type: "custom",
+  name: "apply_patch",
+  description: "Edit files. Put the entire patch in the input string, unchanged, not wrapped in JSON. The patch starts with *** Begin Patch and ends with *** End Patch. Update a file with *** Update File: <path>, then an @@ hunk of -old and +new lines. Add a file with *** Add File: <path> and + lines. Delete a file with *** Delete File: <path>.",
+  format: { type: "text" },
+};
+
+function magpieForwards(type) {
+  return type === "function" || type === "custom" || type === "namespace" || type === "tool_search" || type.startsWith("web_search");
+}
+
+function adaptTool(tool) {
+  if (!tool || typeof tool !== "object") return tool;
+  let next = tool;
+  if (Array.isArray(tool.tools) && tool.tools.length) {
+    const nested = tool.tools.map(adaptTool);
+    if (nested.some((child, index) => child !== tool.tools[index])) next = { ...tool, tools: nested };
+  }
+  const type = typeof next.type === "string" ? next.type : "";
+  if (next.function?.name || magpieForwards(type)) return next;
+  const name = toolName(next) || type;
+  if (!name) return next;
+  return {
+    type: "custom",
+    name,
+    description: typeof next.description === "string" && next.description
+      ? next.description
+      : "Codex native tool. Put its whole free-form input in the input string.",
+    format: next.format && typeof next.format === "object" ? next.format : { type: "text" },
+  };
+}
+
+function eachLeaf(tools, visit, ancestors = []) {
+  if (!Array.isArray(tools)) return;
+  for (const tool of tools) {
+    if (!tool || typeof tool !== "object") continue;
+    const named = toolName(tool);
+    const type = typeof tool.type === "string" ? tool.type : "";
+    const name = named || (type && !magpieForwards(type) ? type : "");
+    const names = name ? [...ancestors, name] : ancestors;
+    if (Array.isArray(tool.tools) && tool.tools.length) {
+      eachLeaf(tool.tools, visit, names);
+      continue;
+    }
+    visit(tool, names);
+  }
+}
+
+function treeHas(tools, pattern) {
+  let found = false;
+  eachLeaf(tools, (_tool, names) => {
+    if (!found && names.some((name) => pattern.test(flatName(name)))) found = true;
+  });
+  return found;
+}
+
+function prepareTools(tools, state) {
+  if (!Array.isArray(tools)) return tools;
+  const adapted = tools.map(adaptTool);
+  let next = adapted.every((tool, index) => tool === tools[index]) ? tools : adapted;
+  if (state.wantPatch && !state.injected && treeHas(next, SHELL_NAME) && !treeHas(next, PATCH_NAME)) {
+    next = next.concat([PATCH_TOOL]);
+    state.injected = true;
+  }
+  return packTools(next, state.budget);
+}
+
 function budgetOf(ctx) {
   const raw = Number(ctx?.options?.budget);
   return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_BUDGET;
@@ -162,11 +232,23 @@ export function onProvider(body, ctx) {
   if (!body || typeof body !== "object") return;
 
   const budget = budgetOf(ctx);
+  const trees = [];
+  if (Array.isArray(body.tools)) trees.push(body.tools);
+  if (Array.isArray(body.input)) {
+    for (const item of body.input) {
+      if (item && typeof item === "object" && Array.isArray(item.tools)) trees.push(item.tools);
+    }
+  }
+  const state = {
+    budget,
+    wantPatch: trees.some((tools) => treeHas(tools, SHELL_NAME)) && !trees.some((tools) => treeHas(tools, PATCH_NAME)),
+    injected: false,
+  };
   let changed = false;
   const out = { ...body };
 
   if (Array.isArray(body.tools)) {
-    const packed = packTools(body.tools, budget);
+    const packed = prepareTools(body.tools, state);
     if (packed !== body.tools) {
       out.tools = packed;
       changed = true;
@@ -177,7 +259,7 @@ export function onProvider(body, ctx) {
     let inputChanged = false;
     const mapped = body.input.map((item) => {
       if (!item || typeof item !== "object" || !Array.isArray(item.tools)) return item;
-      const packed = packTools(item.tools, budget);
+      const packed = prepareTools(item.tools, state);
       if (packed === item.tools) return item;
       inputChanged = true;
       return { ...item, tools: packed };

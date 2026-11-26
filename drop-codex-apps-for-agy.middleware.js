@@ -38,24 +38,33 @@ function isKept(name) {
   return KEEP_NAME.test(name.replaceAll("__", "."));
 }
 
+function containsKept(tool) {
+  if (isKept(toolName(tool))) return true;
+  return Array.isArray(tool?.tools) && tool.tools.some(containsKept);
+}
+
 function filterTool(tool, prefixes, namespaces) {
   if (!tool || typeof tool !== "object") return tool;
   const name = toolName(tool);
+  // Plaud's own namespace (mcp__codex_apps__plaud) and its tools stay whole.
   if (isKept(name)) return tool;
 
-  let next = tool;
-  if (Array.isArray(tool.tools)) {
-    const filtered = filterToolList(tool.tools, prefixes, namespaces);
-    if (filtered !== tool.tools) next = { ...tool, tools: filtered };
-  }
+  const dropSelf = (tool.type === "namespace" && namespaces.includes(name))
+    || prefixes.some((prefix) => name.startsWith(prefix));
 
-  const dropNamespace = tool.type === "namespace" && typeof name === "string" && namespaces.includes(name);
-  const dropPrefix = prefixes.some((prefix) => name.startsWith(prefix));
-  if (dropNamespace || dropPrefix) {
-    if (!Array.isArray(next.tools) || next.tools.length === 0) return null;
-    return next;
+  if (!Array.isArray(tool.tools)) return dropSelf ? null : tool;
+
+  const filtered = filterToolList(tool.tools, prefixes, namespaces);
+  if (dropSelf) {
+    // A connector namespace such as mcp__codex_apps__github keeps short child
+    // names (list_repos). Those children are still that connector. Keep a
+    // dropped namespace only when a descendant is Plaud.
+    const kept = filtered.filter(containsKept);
+    if (kept.length === 0) return null;
+    return { ...tool, tools: kept };
   }
-  return next;
+  if (filtered !== tool.tools) return { ...tool, tools: filtered };
+  return tool;
 }
 
 function filterToolList(tools, prefixes, namespaces) {

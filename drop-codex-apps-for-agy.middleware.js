@@ -39,7 +39,14 @@ function rankOf(names) {
 }
 
 function tokensOf(value) {
-  const bytes = Buffer.byteLength(JSON.stringify(value));
+  // Magpie evaluates middleware outside Node, where Buffer does not exist.
+  // A throw here makes Magpie skip the filter and forward every tool.
+  const json = JSON.stringify(value);
+  let bytes = 0;
+  for (let i = 0; i < json.length; i++) {
+    const code = json.charCodeAt(i);
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : 3;
+  }
   return Math.ceil(bytes / 3);
 }
 

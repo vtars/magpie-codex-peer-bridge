@@ -48,7 +48,57 @@ function decodeHint(input) {
   }
 }
 
+// 插件自己的主机清单：没有 Codex Desktop 的机器（CVM 等）靠它找到其它机器。
+// 格式：{"localName": "个人 CVM", "hosts": [{"id","name","sshTarget","sshPort","identityFile"}]}
+function peerHostsFile() {
+  return process.env.MAGPIE_PEER_HOSTS_FILE || path.join(os.homedir(), ".config", "magpie", "peer-bridge-hosts.json");
+}
+
+function readPeerHostsConfig() {
+  const val = readJsonFile(peerHostsFile());
+  return val && typeof val === "object" ? val : {};
+}
+
+function localDisplayName() {
+  const name = readPeerHostsConfig().localName;
+  return typeof name === "string" && name.trim() ? name.trim() : "Local";
+}
+
+function configuredRemoteHosts() {
+  const raw = readPeerHostsConfig().hosts;
+  if (!Array.isArray(raw)) return [];
+  const hosts = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || entry.enabled === false) continue;
+    const target = String(entry.sshTarget || "").trim();
+    if (!target) continue;
+    const id = String(entry.id || target).trim();
+    hosts.push({
+      id,
+      codexHostId: null,
+      name: String(entry.name || id).trim(),
+      sshTarget: target,
+      sshPort: Number.isInteger(entry.sshPort) && entry.sshPort > 0 ? entry.sshPort : null,
+      identityFile: typeof entry.identityFile === "string" && entry.identityFile.trim() ? entry.identityFile.trim() : null,
+      connectTimeoutSec: Number.isInteger(entry.connectTimeoutSec) && entry.connectTimeoutSec > 0 ? entry.connectTimeoutSec : null,
+    });
+  }
+  return hosts;
+}
+
 function discoverRemoteHosts() {
+  const hosts = codexDesktopRemoteHosts();
+  const seen = new Set(hosts.flatMap((h) => [h.id, h.sshTarget]));
+  for (const host of configuredRemoteHosts()) {
+    if (seen.has(host.id) || seen.has(host.sshTarget)) continue;
+    seen.add(host.id);
+    seen.add(host.sshTarget);
+    hosts.push(host);
+  }
+  return hosts;
+}
+
+function codexDesktopRemoteHosts() {
   const state = readJsonFile(path.join(codexDir(), ".codex-global-state.json"));
   const raw = state?.["codex-managed-remote-connections"];
   if (!Array.isArray(raw)) return [];
@@ -376,7 +426,7 @@ function runRemotePython(host, pyScript, argsObj, timeoutMs = SSH_TIMEOUT_MS) {
       "-o",
       "BatchMode=yes",
       "-o",
-      "ConnectTimeout=8",
+      `ConnectTimeout=${host.connectTimeoutSec || 8}`,
       "-o",
       "LogLevel=ERROR",
     ];
@@ -384,7 +434,7 @@ function runRemotePython(host, pyScript, argsObj, timeoutMs = SSH_TIMEOUT_MS) {
     if (host.identityFile) sshArgs.push("-i", host.identityFile.replace(/^~(?=\/|$)/, os.homedir()));
     sshArgs.push(
       host.sshTarget,
-      `PY=$(command -v python3 || command -v python); [ -n "$PY" ] || { echo "python3 not found" >&2; exit 3; }; exec "$PY" -`
+      `PY=$(command -v python3 || command -v python); [ -n "$PY" ] || { echo "python3 not found" >&2; exit 3; }; PYTHONIOENCODING=utf-8 exec "$PY" -`
     );
 
     const payloadB64 = Buffer.from(JSON.stringify(argsObj), "utf8").toString("base64");
@@ -957,7 +1007,7 @@ async function handleListThreads(args = {}) {
         id: row.id,
         kind: "codex",
         hostId: "local",
-        hostDisplayName: "Local",
+        hostDisplayName: localDisplayName(),
         title: cleanDisplayTitle(row.name, row.title),
         preview: truncateChars(row.preview.trim(), 180),
         cwd: row.cwd,
@@ -1040,7 +1090,7 @@ function readLocalThreadPayload(threadId, turnLimit, includeToolCalls, maxCharsP
   return {
     threadId: row.id,
     hostId: "local",
-    hostDisplayName: "Local",
+    hostDisplayName: localDisplayName(),
     title: cleanDisplayTitle(row.name, row.title),
     cwd: parsed.cwd || row.cwd,
     status: parsed.status,

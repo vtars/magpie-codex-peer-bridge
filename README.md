@@ -16,3 +16,21 @@ magpie plugin add git+https://github.com/vtars/magpie-codex-peer-bridge.git
 ```
 
 Installed via Git URL, Magpie automatically syncs and installs this plugin on every machine sharing your WebDAV / S3 / GitHub sync.
+
+## 没有 Codex Desktop 的机器（CVM 等）
+
+插件默认从 Codex Desktop 的远程主机列表找其它机器。没有 Codex Desktop 的机器上，
+在 `~/.config/magpie/peer-bridge-hosts.json`（或 `MAGPIE_PEER_HOSTS_FILE`）里写主机清单：
+
+```json
+{
+  "localName": "个人 CVM",
+  "hosts": [
+    {"id": "mac", "name": "MacBook", "sshTarget": "user@127.0.0.1", "sshPort": 22022, "connectTimeoutSec": 4},
+    {"id": "gpu-l20", "name": "GPU 开发机 L20", "sshTarget": "root@host", "sshPort": 36000}
+  ]
+}
+```
+
+两份清单合并，Codex Desktop 的优先。子节点的 Codex 可以直接把 MCP 指到主节点的
+`http://<主节点>:3425/mcp/magpie/tools/magpie-codex-peer-bridge`，带上网关 key。

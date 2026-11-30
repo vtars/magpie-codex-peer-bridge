@@ -8,6 +8,13 @@ import path from "node:path";
 
 const SSH_TIMEOUT_MS = 15_000;
 const MAX_WAIT_SECONDS = 45;
+// 对话记录里最后一轮"开始了没结束"，但文件这么久没动，就认为那个进程已经不在了
+const STALE_RUNNING_MS = 30 * 60 * 1000;
+
+function applyStaleness(status, mtimeMs) {
+  if (status === "running" && mtimeMs && Date.now() - mtimeMs > STALE_RUNNING_MS) return "stalled";
+  return status;
+}
 
 function codexDir() {
   const envDir = process.env.CODEX_HOME?.trim();
@@ -81,6 +88,7 @@ function configuredRemoteHosts() {
       sshPort: Number.isInteger(entry.sshPort) && entry.sshPort > 0 ? entry.sshPort : null,
       identityFile: typeof entry.identityFile === "string" && entry.identityFile.trim() ? entry.identityFile.trim() : null,
       connectTimeoutSec: Number.isInteger(entry.connectTimeoutSec) && entry.connectTimeoutSec > 0 ? entry.connectTimeoutSec : null,
+      forcedAgent: entry.forcedAgent === true,
     });
   }
   return hosts;
@@ -420,6 +428,72 @@ function parseRolloutTurns(text, turnLimit, includeToolCalls, maxCharsPerItem) {
   return { cwd, status, totalTurns: nonEmpty.length, turns: sliced };
 }
 
+function remoteOpName(pyScript) {
+  if (pyScript === REMOTE_LIST_THREADS_PY) return "list";
+  if (pyScript === REMOTE_READ_THREAD_PY) return "read";
+  if (pyScript === REMOTE_SEND_APP_SERVER_PY) return "send";
+  return null;
+}
+
+// 受限登录用的固定脚本：对方 authorized_keys 里用 command= 锁死成只能跑它，
+// 只能做 list / read / send 三件事，拿不到 shell。
+function peerAgentSource() {
+  const ops = {
+    list: REMOTE_LIST_THREADS_PY,
+    read: REMOTE_READ_THREAD_PY,
+    send: REMOTE_SEND_APP_SERVER_PY,
+  };
+  const encoded = Object.entries(ops)
+    .map(([k, v]) => `    ${JSON.stringify(k)}: ${JSON.stringify(Buffer.from(v, "utf8").toString("base64"))},`)
+    .join("\n");
+  return [
+    "# 由 magpie-codex-peer-bridge 自动生成，插件每次加载时覆盖，不要手改。",
+    "import base64, json, sys",
+    "try:",
+    "    sys.stdout.reconfigure(encoding='utf-8')",
+    "except Exception:",
+    "    pass",
+    'MARKER = "@@MAGPIE_PEER@@"',
+    "OPS = {",
+    encoded,
+    "}",
+    "try:",
+    "    REQ = json.loads(sys.stdin.read() or '{}')",
+    "except Exception:",
+    "    REQ = {}",
+    "op = REQ.get('op')",
+    "if op not in OPS:",
+    "    print(MARKER + json.dumps({'__error__': 'unknown op: %s' % op}))",
+    "    sys.exit(2)",
+    "ARGS = REQ.get('args') or {}",
+    "src = base64.b64decode(OPS[op]).decode('utf-8')",
+    "try:",
+    "    exec(compile(src, 'peer-' + op, 'exec'), {'ARGS': ARGS, 'MARKER': MARKER, 'json': json, 'base64': base64, 'sys': sys, '__name__': '__main__'})",
+    "except SystemExit:",
+    "    raise",
+    "except Exception as _e:",
+    "    print(MARKER + json.dumps({'__error__': str(_e)}, ensure_ascii=False))",
+    "    sys.exit(1)",
+    "",
+  ].join("\n");
+}
+
+function peerAgentPath() {
+  return path.join(os.homedir(), ".config", "magpie", "peer-bridge-agent.py");
+}
+
+function writePeerAgentFile(target = peerAgentPath()) {
+  const src = peerAgentSource();
+  try {
+    if (fs.existsSync(target) && fs.readFileSync(target, "utf8") === src) return target;
+  } catch {}
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const tmp = `${target}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, src, { mode: 0o644 });
+  fs.renameSync(tmp, target);
+  return target;
+}
+
 function runRemotePython(host, pyScript, argsObj, timeoutMs = SSH_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const sshArgs = [
@@ -448,6 +522,13 @@ function runRemotePython(host, pyScript, argsObj, timeoutMs = SSH_TIMEOUT_MS) {
       '    print(MARKER + json.dumps({"__error__": str(_e)}, ensure_ascii=False))',
       "    sys.exit(1)",
     ].join("\n");
+
+    let stdinPayload = wrappedScript;
+    if (host.forcedAgent) {
+      const op = remoteOpName(pyScript);
+      if (!op) return reject(new Error(`operation not allowed on restricted host ${host.name}`));
+      stdinPayload = JSON.stringify({ op, args: argsObj });
+    }
 
     const child = spawn("ssh", sshArgs, { stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
@@ -483,7 +564,7 @@ function runRemotePython(host, pyScript, argsObj, timeoutMs = SSH_TIMEOUT_MS) {
       }
       reject(new Error(stderr.trim() || `SSH exited with code ${code}`));
     });
-    child.stdin.end(wrappedScript);
+    child.stdin.end(stdinPayload);
   });
 }
 
@@ -590,7 +671,7 @@ with open(rollout, "rb") as fh:
         fh.seek(size - 2 * 1024 * 1024)
         fh.readline()
     raw = fh.read().decode("utf-8", errors="replace")
-print(MARKER + json.dumps({"found": True, "meta": meta, "raw": raw}, ensure_ascii=False))
+print(MARKER + json.dumps({"found": True, "meta": meta, "raw": raw, "rolloutMtime": os.path.getmtime(rollout)}, ensure_ascii=False))
 `;
 
 const REMOTE_SEND_APP_SERVER_PY = `
@@ -682,14 +763,90 @@ def call(method, params):
 call("initialize", {"clientInfo": {"name": "magpie-codex-peer", "version": "0.1.0"}})
 ws_send(sock, json.dumps({"jsonrpc": "2.0", "method": "initialized"}))
 
+# 同一个对话不能被两个 Codex 进程同时加载：各自在内存里有一份历史，会互相看不到对方写的轮次。
+# 加载中的进程会一直开着对话记录文件，用这个判断还有谁在用它。
+def find_rollout():
+    best = None
+    for sub in ("sessions", "archived_sessions"):
+        root = os.path.join(codex_dir, sub)
+        if not os.path.isdir(root):
+            continue
+        for dp, _, fns in os.walk(root):
+            for fn in fns:
+                if fn.endswith(".jsonl") and tid in fn:
+                    fp = os.path.join(dp, fn)
+                    mt = os.path.getmtime(fp)
+                    if not best or mt > best[0]:
+                        best = (mt, fp)
+    return best[1] if best else None
+
+def holder_pids(fp):
+    real = os.path.realpath(fp)
+    pids = set()
+    if os.path.isdir("/proc/self/fd"):
+        me = os.getuid()
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                if os.stat("/proc/" + d).st_uid != me:
+                    continue
+                for fd in os.listdir("/proc/" + d + "/fd"):
+                    try:
+                        if os.readlink("/proc/" + d + "/fd/" + fd) == real:
+                            pids.add(int(d))
+                            break
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+    else:
+        import subprocess
+        try:
+            out = subprocess.run(["lsof", "-t", "--", real], capture_output=True, text=True, timeout=10).stdout
+            pids = {int(x) for x in out.split() if x.strip().isdigit()}
+        except Exception:
+            pass
+    pids.discard(os.getpid())
+    return pids
+
+def holder_names(pids):
+    names = []
+    for p in sorted(pids):
+        try:
+            import subprocess
+            names.append(subprocess.run(["ps", "-o", "comm=", "-p", str(p)], capture_output=True, text=True, timeout=5).stdout.strip() or str(p))
+        except Exception:
+            names.append(str(p))
+    return names
+
+force = bool(ARGS.get("force"))
+loaded_here = True
+t = None
 try:
     t = call("thread/read", {"threadId": tid, "includeTurns": False})
+    if (((t.get("thread") or t).get("status") or {}).get("type")) == "notLoaded":
+        loaded_here = False
 except RuntimeError as e:
-    if "not loaded" in str(e):
-        call("thread/resume", {"threadId": tid, "excludeTurns": True})
-        t = call("thread/read", {"threadId": tid, "includeTurns": False})
-    else:
+    if "not loaded" not in str(e):
         raise
+    loaded_here = False
+rollout_path = ((t or {}).get("thread") or {}).get("path") or find_rollout()
+
+if rollout_path and not force:
+    holders = holder_pids(rollout_path)
+    # 这里已经加载时，holders 里有本机 app-server 自己；多于一个才说明别处也开着
+    if (holders and not loaded_here) or len(holders) > 1:
+        raise RuntimeError(
+            "BUSY_ELSEWHERE: 这个对话正被另一个 Codex 进程加载着（" + ", ".join(holder_names(holders)) + "）。"
+            "两个进程同时往一个对话里写会互相看不到对方的轮次，所以没有发送。"
+            "如果是 ChatGPT/Codex 桌面版开着它，需要让桌面版改用共享的 app-server；"
+            "如果是 codex exec 之类的一次性进程，等它结束（wait_threads）后再发；确认无妨可传 force=true。"
+        )
+
+if not loaded_here:
+    call("thread/resume", {"threadId": tid, "excludeTurns": True})
+    t = call("thread/read", {"threadId": tid, "includeTurns": False})
 
 thread_obj = t.get("thread", t)
 status_type = (thread_obj.get("status") or {}).get("type")
@@ -957,7 +1114,7 @@ function runLocalPython(pyScript, argsObj, timeoutMs = 25000) {
       "    sys.exit(1)",
     ].join("\n");
 
-    const child = spawn("python3", ["-"], { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn("python3", ["-"], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, PYTHONIOENCODING: "utf-8" } });
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => {
@@ -1087,6 +1244,11 @@ function readLocalThreadPayload(threadId, turnLimit, includeToolCalls, maxCharsP
     }
   }
   const parsed = parseRolloutTurns(raw, turnLimit, includeToolCalls, maxCharsPerItem);
+  let mtimeMs = 0;
+  try {
+    if (rolloutPath) mtimeMs = fs.statSync(rolloutPath).mtimeMs;
+  } catch {}
+  parsed.status = applyStaleness(parsed.status, mtimeMs);
   return {
     threadId: row.id,
     hostId: "local",
@@ -1105,6 +1267,7 @@ async function readRemoteThreadPayload(host, threadId, turnLimit, includeToolCal
   if (!res?.found) return null;
   const meta = res.meta || {};
   const parsed = parseRolloutTurns(res.raw || "", turnLimit, includeToolCalls, maxCharsPerItem);
+  parsed.status = applyStaleness(parsed.status, Number(res.rolloutMtime || 0) * 1000);
   return {
     threadId,
     hostId: host.id,
@@ -1202,6 +1365,7 @@ async function handleSendMessage(args = {}) {
     : prompt;
   const modelOverride = typeof args.model === "string" && args.model.trim() ? args.model.trim() : null;
   const effortOverride = typeof args.effort === "string" && args.effort.trim() ? args.effort.trim() : null;
+  const force = args.force === true;
 
   // Locate target host & cwd
   const targetHint = resolveHostByHint(args.hostId);
@@ -1247,18 +1411,27 @@ async function handleSendMessage(args = {}) {
     const res = await runRemotePython(resolvedHost.host, REMOTE_SEND_APP_SERVER_PY, {
       threadId,
       prompt: wrappedPrompt,
-    });
+      force,
+    }, 40_000);
     return { ok: true, hostId: canonicalHostId, threadId, ipcFallbackReason: ipcError, ...res };
   }
 
   const localRes = await runLocalPython(REMOTE_SEND_APP_SERVER_PY, {
     threadId,
     prompt: wrappedPrompt,
-  });
+    force,
+  }, 40_000);
   return { ok: true, hostId: "local", threadId, ipcFallbackReason: ipcError, ...localRes };
 }
 
-export const CodexPeerBridgePlugin = async () => ({
+export const CodexPeerBridgePlugin = async () => {
+  try {
+    writePeerAgentFile();
+  } catch {}
+  return pluginDefinition();
+};
+
+const pluginDefinition = () => ({
   tool: {
     list_threads: {
       description:
@@ -1315,7 +1488,7 @@ export const CodexPeerBridgePlugin = async () => ({
     },
     send_message_to_thread: {
       description:
-        "Send a message to any existing local or remote Codex thread (prefers Codex Desktop IPC for live UI sync, falls back to app-server-control.sock).",
+        "Send a message to any existing local or remote Codex thread through that machine's shared Codex app-server (app-server-control.sock; old Codex Desktop IPC is tried first when present). Refuses with BUSY_ELSEWHERE when another Codex process has the thread loaded.",
       args: {
         type: "object",
         properties: {
@@ -1325,6 +1498,7 @@ export const CodexPeerBridgePlugin = async () => ({
           sourceThreadId: { type: "string", description: "Optional caller thread ID for attribution." },
           model: { type: "string", description: "Optional model override when sending via Desktop IPC." },
           effort: { type: "string", description: "Optional reasoning effort override when sending via Desktop IPC." },
+          force: { type: "boolean", description: "Send even if another Codex process (e.g. a desktop app not sharing the app-server, or codex exec) currently has the thread loaded. Default false; only use after confirming it is safe." },
         },
         required: ["threadId", "prompt"],
       },

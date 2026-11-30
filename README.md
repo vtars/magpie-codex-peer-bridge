@@ -34,3 +34,19 @@ Installed via Git URL, Magpie automatically syncs and installs this plugin on ev
 
 两份清单合并，Codex Desktop 的优先。子节点的 Codex 可以直接把 MCP 指到主节点的
 `http://<主节点>:3425/mcp/magpie/tools/magpie-codex-peer-bridge`，带上网关 key。
+
+## 发消息怎么走
+
+- 每台机器都靠自己的 Codex app-server（`~/.codex/app-server-control/app-server-control.sock`）收消息。
+  Linux 开发机上 Codex Desktop 远程连接时会自动起这个服务；Mac 上要自己起一个（launchd 常驻
+  `codex -c features.code_mode_host=true app-server --listen unix://`），并让 ChatGPT/Codex 桌面版
+  用同一个服务（`launchctl setenv CODEX_APP_SERVER_USE_LOCAL_DAEMON 1` 后重启桌面版），这样桌面版界面实时显示。
+- 同一个对话如果正被别的 Codex 进程加载着（`codex exec`、没改用共享服务的桌面版），插件拒绝发送并返回
+  `BUSY_ELSEWHERE`，避免两个进程各写各的。确认无妨时可传 `force: true`。
+- 对话记录里最后一轮没结束、但文件 30 分钟没动，状态显示为 `stalled`（进程多半已经不在了）。
+
+## 受限登录
+
+主机清单里 `"forcedAgent": true` 的机器，插件只发 `{"op","args"}`，对方 `authorized_keys` 用
+`command="PYTHONIOENCODING=utf-8 /usr/bin/python3 ~/.config/magpie/peer-bridge-agent.py",restrict`
+锁死，只能 list / read / send，拿不到 shell。`peer-bridge-agent.py` 由插件每次加载时生成。

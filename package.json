@@ -13,6 +13,7 @@
   "files": [
     "index.mjs",
     "drop-codex-apps-for-agy.middleware.js",
+    "cc-switch-peer-compat.py",
     "README.md"
   ],
   "keywords": [

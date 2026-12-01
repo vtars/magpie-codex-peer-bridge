@@ -840,8 +840,7 @@ if rollout_path and not force:
         raise RuntimeError(
             "BUSY_ELSEWHERE: 这个对话正被另一个 Codex 进程加载着（" + ", ".join(holder_names(holders)) + "）。"
             "两个进程同时往一个对话里写会互相看不到对方的轮次，所以没有发送。"
-            "如果是 ChatGPT/Codex 桌面版开着它，需要让桌面版改用共享的 app-server；"
-            "如果是 codex exec 之类的一次性进程，等它结束（wait_threads）后再发；确认无妨可传 force=true。"
+            "插件会把消息放进待发队列，等对方松开后自动发出。"
         )
 
 if not loaded_here:
@@ -1396,7 +1395,141 @@ async function handleSendMessage(args = {}) {
   }
 
   const canonicalHostId = resolvedHost.kind === "local" ? "local" : resolvedHost.host.id;
+  const job = {
+    id: crypto.randomUUID(),
+    hostId: canonicalHostId,
+    threadId,
+    cwd,
+    prompt: wrappedPrompt,
+    model: modelOverride,
+    effort: effortOverride,
+    createdAt: Date.now(),
+  };
+  try {
+    return await deliverMessage(job, resolvedHost, force);
+  } catch (err) {
+    const msg = err?.message || String(err);
+    if (!msg.includes("BUSY_ELSEWHERE") || args.queueIfBusy === false) throw err;
+    enqueueOutbox(job, msg);
+    return {
+      ok: true,
+      queued: true,
+      queueId: job.id,
+      hostId: canonicalHostId,
+      threadId,
+      reason: msg,
+      note: `对话正被桌面版占用，消息已进待发队列，对方松开后自动发出（每 ${OUTBOX_RETRY_MS / 1000} 秒检查一次，最多等 ${OUTBOX_MAX_AGE_MS / 3600000} 小时）。用 list_pending_messages 查看。`,
+    };
+  }
+}
 
+// ---- 待发队列：对话被别的进程占着时先存起来，松开后自动发 ----
+const OUTBOX_RETRY_MS = 20_000;
+const OUTBOX_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+let outboxTimer = null;
+let outboxRunning = false;
+
+function outboxPath() {
+  return path.join(os.homedir(), ".config", "magpie", "peer-bridge-outbox.json");
+}
+
+function readOutbox() {
+  const v = readJsonFile(outboxPath());
+  return v && Array.isArray(v.pending) ? v : { pending: [], done: [] };
+}
+
+function writeOutbox(box) {
+  box.done = (box.done || []).slice(-50);
+  const p = outboxPath();
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  const tmp = `${p}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(box, null, 2));
+  fs.renameSync(tmp, p);
+}
+
+function enqueueOutbox(job, reason) {
+  const box = readOutbox();
+  box.pending.push({ ...job, attempts: 1, lastError: reason, lastTriedAt: Date.now() });
+  writeOutbox(box);
+  ensureOutboxTimer();
+}
+
+function ensureOutboxTimer() {
+  if (outboxTimer) return;
+  outboxTimer = setInterval(() => {
+    flushOutbox().catch(() => {});
+  }, OUTBOX_RETRY_MS);
+  if (typeof outboxTimer.unref === "function") outboxTimer.unref();
+}
+
+function hostForJob(job) {
+  if (job.hostId === "local") return { kind: "local" };
+  const host = discoverRemoteHosts().find((h) => h.id === job.hostId);
+  return host ? { kind: "remote", host } : null;
+}
+
+async function flushOutbox() {
+  if (outboxRunning) return;
+  outboxRunning = true;
+  try {
+    const box = readOutbox();
+    if (!box.pending.length) {
+      clearInterval(outboxTimer);
+      outboxTimer = null;
+      return;
+    }
+    const keep = [];
+    for (const job of box.pending) {
+      if (Date.now() - job.createdAt > OUTBOX_MAX_AGE_MS) {
+        box.done.push({ ...job, status: "expired", finishedAt: Date.now() });
+        continue;
+      }
+      const target = hostForJob(job);
+      if (!target) {
+        keep.push({ ...job, lastError: `host ${job.hostId} not configured` });
+        continue;
+      }
+      try {
+        const res = await deliverMessage(job, target, false);
+        box.done.push({ ...job, status: "sent", finishedAt: Date.now(), turnId: res.turnId || null, via: res.via || null });
+      } catch (err) {
+        const msg = err?.message || String(err);
+        keep.push({ ...job, attempts: (job.attempts || 0) + 1, lastError: msg, lastTriedAt: Date.now() });
+      }
+    }
+    // 处理期间可能有新入队的
+    const latest = readOutbox();
+    const seen = new Set(box.pending.map((j) => j.id));
+    for (const j of latest.pending) if (!seen.has(j.id)) keep.push(j);
+    writeOutbox({ pending: keep, done: box.done });
+  } finally {
+    outboxRunning = false;
+  }
+}
+
+function handleListPending(args = {}) {
+  const box = readOutbox();
+  const brief = (j) => ({
+    queueId: j.id,
+    hostId: j.hostId,
+    threadId: j.threadId,
+    prompt: truncateChars(j.prompt, 200),
+    createdAt: j.createdAt,
+    attempts: j.attempts,
+    lastError: j.lastError ? truncateChars(j.lastError, 200) : null,
+    status: j.status || "pending",
+    turnId: j.turnId || null,
+  });
+  if (args.cancelQueueId) {
+    const before = box.pending.length;
+    box.pending = box.pending.filter((j) => j.id !== args.cancelQueueId);
+    if (box.pending.length !== before) writeOutbox(box);
+  }
+  return { pending: box.pending.map(brief), recent: (box.done || []).slice(-10).map(brief) };
+}
+
+async function deliverMessage(job, resolvedHost, force) {
+  const { hostId: canonicalHostId, threadId, cwd, prompt: wrappedPrompt, model: modelOverride, effort: effortOverride } = job;
   // 1. Try local Codex Desktop IPC first so desktop UI stays in sync
   let ipcError = null;
   try {
@@ -1427,6 +1560,9 @@ async function handleSendMessage(args = {}) {
 export const CodexPeerBridgePlugin = async () => {
   try {
     writePeerAgentFile();
+  } catch {}
+  try {
+    if (readOutbox().pending.length) ensureOutboxTimer();
   } catch {}
   return pluginDefinition();
 };
@@ -1488,7 +1624,7 @@ const pluginDefinition = () => ({
     },
     send_message_to_thread: {
       description:
-        "Send a message to any existing local or remote Codex thread through that machine's shared Codex app-server (app-server-control.sock; old Codex Desktop IPC is tried first when present). Refuses with BUSY_ELSEWHERE when another Codex process has the thread loaded.",
+        "Send a message to any existing local or remote Codex thread through that machine's shared Codex app-server (app-server-control.sock; old Codex Desktop IPC is tried first when present). If another Codex process (e.g. the ChatGPT desktop app showing that thread) has it loaded, the message is queued and delivered automatically once it is released (result has queued: true).",
       args: {
         type: "object",
         properties: {
@@ -1499,11 +1635,25 @@ const pluginDefinition = () => ({
           model: { type: "string", description: "Optional model override when sending via Desktop IPC." },
           effort: { type: "string", description: "Optional reasoning effort override when sending via Desktop IPC." },
           force: { type: "boolean", description: "Send even if another Codex process (e.g. a desktop app not sharing the app-server, or codex exec) currently has the thread loaded. Default false; only use after confirming it is safe." },
+          queueIfBusy: { type: "boolean", description: "Default true: when the thread is busy elsewhere, queue and deliver later. false: return the BUSY_ELSEWHERE error instead." },
         },
         required: ["threadId", "prompt"],
       },
       async execute(args) {
         return await handleSendMessage(args);
+      },
+    },
+    list_pending_messages: {
+      description:
+        "List messages waiting in this bridge's outbox (queued because the target thread was busy in another Codex process) and the last delivered/expired ones. Pass cancelQueueId to drop one pending message.",
+      args: {
+        type: "object",
+        properties: {
+          cancelQueueId: { type: "string", description: "Optional queueId of a pending message to cancel." },
+        },
+      },
+      async execute(args) {
+        return handleListPending(args);
       },
     },
   },

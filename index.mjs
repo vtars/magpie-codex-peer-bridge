@@ -180,7 +180,7 @@ function findLatestStateSqlite(dir) {
 function cleanDisplayTitle(name, rawTitle) {
   const n = typeof name === "string" ? name.trim() : "";
   if (n) return n;
-  const t = typeof rawTitle === "string" ? rawTitle.trim() : "";
+  const t = typeof rawTitle === "string" ? unwrapDelegationText(rawTitle.trim()).trim() : "";
   if (!t) return "(untitled)";
   const firstLine = t.split(/\r?\n/)[0].trim();
   return truncateChars(firstLine, 120);
@@ -191,6 +191,50 @@ function truncateChars(text, maxChars) {
   const arr = Array.from(text);
   if (arr.length <= maxChars) return text;
   return arr.slice(0, maxChars).join("") + "…";
+}
+
+// Codex Desktop renders the native "Sent by ChatGPT from another chat" badge only for
+// user text that exactly matches this envelope (same format as its own
+// send_message_to_thread). The <input> body must be XML-escaped: the client rejects
+// any raw "<" inside it and then shows the raw tags instead.
+const CODEX_DELEGATION_RE =
+  /^<codex_delegation>\s*<source_thread_id>([^<]*)<\/source_thread_id>\s*(?:<source_orbit_id>([^<]*)<\/source_orbit_id>\s*)?<input>([\s\S]*)<\/input>\s*<\/codex_delegation>$/;
+
+function escapeDelegationXml(str) {
+  return String(str ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function unescapeDelegationXml(str) {
+  return String(str ?? "").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+}
+
+function wrapCodexDelegation(prompt, sourceThreadId) {
+  if (parseCodexDelegation(prompt)) return prompt;
+  return [
+    "<codex_delegation>",
+    `  <source_thread_id>${escapeDelegationXml(sourceThreadId || "")}</source_thread_id>`,
+    `  <input>${escapeDelegationXml(prompt)}</input>`,
+    "</codex_delegation>",
+  ].join("\n");
+}
+
+function parseCodexDelegation(text) {
+  if (typeof text !== "string") return null;
+  const m = text.trim().match(CODEX_DELEGATION_RE);
+  if (!m || m[3].includes("<")) return null;
+  return { sourceThreadId: unescapeDelegationXml(m[1]).trim() || null, input: unescapeDelegationXml(m[3]) };
+}
+
+// Legacy "[Message from thread X]\n..." prefix from older bridge versions.
+function parseLegacyThreadPrefix(text) {
+  if (typeof text !== "string") return null;
+  const m = text.match(/^\[Message from thread ([^\]\s]+)\]\r?\n([\s\S]*)$/);
+  return m ? { sourceThreadId: m[1], input: m[2] } : null;
+}
+
+function unwrapDelegationText(text) {
+  const d = parseCodexDelegation(text) || parseLegacyThreadPrefix(text);
+  return d ? d.input : text;
 }
 
 function queryLocalThreads(archivedFilter, limit) {
@@ -357,6 +401,8 @@ function extractMessageText(payload) {
 function parseRolloutTurns(text, turnLimit, includeToolCalls, maxCharsPerItem) {
   let cwd = "";
   let status = "idle";
+  let ownThreadId = null;
+  const callIds = new Set();
   const turns = [];
   let current = null;
 
@@ -379,8 +425,9 @@ function parseRolloutTurns(text, turnLimit, includeToolCalls, maxCharsPerItem) {
     const type = obj.type;
     const payload = obj.payload || {};
 
-    if (type === "session_meta" && typeof payload.cwd === "string" && payload.cwd) {
-      cwd = payload.cwd;
+    if (type === "session_meta") {
+      if (typeof payload.cwd === "string" && payload.cwd) cwd = payload.cwd;
+      if (typeof payload.id === "string" && payload.id) ownThreadId = payload.id;
     } else if (type === "event_msg") {
       if (payload.type === "task_started") {
         status = "running";
@@ -397,8 +444,46 @@ function parseRolloutTurns(text, turnLimit, includeToolCalls, maxCharsPerItem) {
         const msgText = extractMessageText(payload).trim();
         if (!msgText || isAmbientHarnessMessage(role, msgText)) continue;
         const turn = ensureTurn();
-        turn.items.push({ role, text: truncateChars(msgText, maxCharsPerItem) });
-      } else if (includeToolCalls && (ptype === "function_call" || ptype === "custom_tool_call")) {
+        const deleg = role === "user" ? parseCodexDelegation(msgText) || parseLegacyThreadPrefix(msgText) : null;
+        if (deleg) {
+          turn.items.push({
+            role,
+            fromThreadId: deleg.sourceThreadId,
+            text: truncateChars(deleg.input.trim(), maxCharsPerItem),
+          });
+        } else {
+          turn.items.push({ role, text: truncateChars(msgText, maxCharsPerItem) });
+        }
+      } else if (
+        (ptype === "function_call_output" || ptype === "custom_tool_call_output") &&
+        payload.name === "send_message_to_thread" &&
+        typeof payload.output === "string" &&
+        parseCodexDelegation(payload.output) &&
+        !callIds.has(payload.call_id)
+      ) {
+        // Incoming native delegation (app-server >= 0.151 delivers it as an orphan tool
+        // output). Own outbound sends have a matching function_call recorded above.
+        const deleg = parseCodexDelegation(payload.output);
+        const isOwnOutbound = !deleg.sourceThreadId || deleg.sourceThreadId === ownThreadId;
+        if (isOwnOutbound) {
+          if (includeToolCalls) {
+            const turn = ensureTurn();
+            turn.items.push({
+              role: "tool_output",
+              output: truncateChars(deleg.input.trim(), maxCharsPerItem),
+            });
+          }
+        } else {
+          const turn = ensureTurn();
+          turn.items.push({
+            role: "user",
+            fromThreadId: deleg.sourceThreadId,
+            text: truncateChars(deleg.input.trim(), maxCharsPerItem),
+          });
+        }
+      } else if (ptype === "function_call" || ptype === "custom_tool_call") {
+        if (payload.name === "send_message_to_thread" && payload.call_id) callIds.add(payload.call_id);
+        if (!includeToolCalls) continue;
         const turn = ensureTurn();
         turn.items.push({
           role: "tool_call",
@@ -1359,9 +1444,9 @@ async function handleSendMessage(args = {}) {
   if (!prompt) throw new Error("prompt is required");
 
   const sourceThreadId = typeof args.sourceThreadId === "string" && args.sourceThreadId.trim() ? args.sourceThreadId.trim() : null;
-  const wrappedPrompt = sourceThreadId
-    ? `[Message from thread ${sourceThreadId}]\n${prompt}`
-    : prompt;
+  // Always wrap: Codex Desktop shows its native "sent from another chat" badge for this
+  // envelope (an empty source_thread_id still shows the badge, just without a jump link).
+  const wrappedPrompt = wrapCodexDelegation(prompt, sourceThreadId);
   const modelOverride = typeof args.model === "string" && args.model.trim() ? args.model.trim() : null;
   const effortOverride = typeof args.effort === "string" && args.effort.trim() ? args.effort.trim() : null;
   const force = args.force === true;
@@ -1513,7 +1598,7 @@ function handleListPending(args = {}) {
     queueId: j.id,
     hostId: j.hostId,
     threadId: j.threadId,
-    prompt: truncateChars(j.prompt, 200),
+    prompt: truncateChars(unwrapDelegationText(j.prompt), 200),
     createdAt: j.createdAt,
     attempts: j.attempts,
     lastError: j.lastError ? truncateChars(j.lastError, 200) : null,
@@ -1631,7 +1716,7 @@ const pluginDefinition = () => ({
           threadId: { type: "string", description: "Target Codex thread ID." },
           prompt: { type: "string", description: "Message text to send to the target thread." },
           hostId: { type: "string", description: "Optional host hint ('local' or remote hostId/alias)." },
-          sourceThreadId: { type: "string", description: "Optional caller thread ID for attribution." },
+          sourceThreadId: { type: "string", description: "Your own (caller) Codex thread ID. Strongly recommended: the target's Codex Desktop shows the native 'Sent by ChatGPT from another chat' badge, and this ID makes the badge link back to your thread." },
           model: { type: "string", description: "Optional model override when sending via Desktop IPC." },
           effort: { type: "string", description: "Optional reasoning effort override when sending via Desktop IPC." },
           force: { type: "boolean", description: "Send even if another Codex process (e.g. a desktop app not sharing the app-server, or codex exec) currently has the thread loaded. Default false; only use after confirming it is safe." },

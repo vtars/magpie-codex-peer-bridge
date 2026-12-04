@@ -398,7 +398,30 @@ function extractMessageText(payload) {
   return parts.join("\n");
 }
 
-function parseRolloutTurns(text, turnLimit, includeToolCalls, maxCharsPerItem) {
+function lineRelevantForRollout(line, includeToolCalls) {
+  if (
+    line.includes('"session_meta"') ||
+    line.includes('"task_started"') ||
+    line.includes('"task_complete"') ||
+    line.includes('"turn_aborted"')
+  ) {
+    return true;
+  }
+  if (!line.includes('"response_item"')) return false;
+  if (line.includes('"message"') || line.includes("send_message_to_thread")) return true;
+  if (
+    includeToolCalls &&
+    (line.includes('"function_call"') ||
+      line.includes('"custom_tool_call"') ||
+      line.includes('"function_call_output"') ||
+      line.includes('"custom_tool_call_output"'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function createRolloutParser(turnLimit, includeToolCalls, maxCharsPerItem, { query = "", turnOffset = 0 } = {}) {
   let cwd = "";
   let status = "idle";
   let ownThreadId = null;
@@ -414,13 +437,13 @@ function parseRolloutTurns(text, turnLimit, includeToolCalls, maxCharsPerItem) {
     return current;
   };
 
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.trim()) continue;
+  function feedLine(line) {
+    if (!line || !line.trim() || !lineRelevantForRollout(line, includeToolCalls)) return;
     let obj;
     try {
       obj = JSON.parse(line);
     } catch {
-      continue;
+      return;
     }
     const type = obj.type;
     const payload = obj.payload || {};
@@ -440,9 +463,9 @@ function parseRolloutTurns(text, turnLimit, includeToolCalls, maxCharsPerItem) {
       const ptype = payload.type;
       if (ptype === "message") {
         const role = String(payload.role || "");
-        if (role !== "user" && role !== "assistant") continue;
+        if (role !== "user" && role !== "assistant") return;
         const msgText = extractMessageText(payload).trim();
-        if (!msgText || isAmbientHarnessMessage(role, msgText)) continue;
+        if (!msgText || isAmbientHarnessMessage(role, msgText)) return;
         const turn = ensureTurn();
         const deleg = role === "user" ? parseCodexDelegation(msgText) || parseLegacyThreadPrefix(msgText) : null;
         if (deleg) {
@@ -483,7 +506,7 @@ function parseRolloutTurns(text, turnLimit, includeToolCalls, maxCharsPerItem) {
         }
       } else if (ptype === "function_call" || ptype === "custom_tool_call") {
         if (payload.name === "send_message_to_thread" && payload.call_id) callIds.add(payload.call_id);
-        if (!includeToolCalls) continue;
+        if (!includeToolCalls) return;
         const turn = ensureTurn();
         turn.items.push({
           role: "tool_call",
@@ -508,9 +531,64 @@ function parseRolloutTurns(text, turnLimit, includeToolCalls, maxCharsPerItem) {
     }
   }
 
-  const nonEmpty = turns.filter((t) => t.items.length > 0);
-  const sliced = nonEmpty.slice(-turnLimit);
-  return { cwd, status, totalTurns: nonEmpty.length, turns: sliced };
+  function finish() {
+    const nonEmpty = turns.filter((t) => t.items.length > 0);
+    const q = String(query || "").trim().toLowerCase();
+    let pool = nonEmpty;
+    let matchedTurns = null;
+    if (q) {
+      pool = nonEmpty.filter((t) =>
+        t.items.some((it) => {
+          const hay = `${it.text || ""}\n${it.name || ""}\n${it.arguments || ""}\n${it.output || ""}`.toLowerCase();
+          return hay.includes(q);
+        })
+      );
+      matchedTurns = pool.length;
+    }
+    const off = Math.max(0, Number(turnOffset) || 0);
+    const end = Math.max(0, pool.length - off);
+    const start = Math.max(0, end - turnLimit);
+    const sliced = pool.slice(start, end);
+    return {
+      cwd,
+      status,
+      totalTurns: nonEmpty.length,
+      ...(matchedTurns !== null ? { matchedTurns } : {}),
+      turns: sliced,
+    };
+  }
+
+  return { feedLine, finish };
+}
+
+function parseRolloutTurns(text, turnLimit, includeToolCalls, maxCharsPerItem, opts = {}) {
+  const parser = createRolloutParser(turnLimit, includeToolCalls, maxCharsPerItem, opts);
+  for (const line of text.split(/\r?\n/)) {
+    parser.feedLine(line);
+  }
+  return parser.finish();
+}
+
+function parseRolloutFileStreaming(filePath, turnLimit, includeToolCalls, maxCharsPerItem, opts = {}) {
+  const parser = createRolloutParser(turnLimit, includeToolCalls, maxCharsPerItem, opts);
+  const fd = fs.openSync(filePath, "r");
+  const chunkSize = 1024 * 1024;
+  const buf = Buffer.allocUnsafe(chunkSize);
+  let carry = "";
+  try {
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, chunkSize, null);
+      if (n <= 0) break;
+      const chunk = carry + buf.toString("utf8", 0, n);
+      const lines = chunk.split(/\r?\n/);
+      carry = lines.pop() ?? "";
+      for (const line of lines) parser.feedLine(line);
+    }
+    if (carry) parser.feedLine(carry);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return parser.finish();
 }
 
 function remoteOpName(pyScript) {
@@ -749,14 +827,198 @@ if not rollout:
 if not rollout or not os.path.exists(rollout):
     print(MARKER + json.dumps({"found": False}))
     raise SystemExit(0)
-# Read tail up to 2MB to stay fast over SSH
+if ARGS.get("metaOnly"):
+    print(MARKER + json.dumps({"found": True, "meta": meta, "rolloutMtime": os.path.getmtime(rollout)}, ensure_ascii=False))
+    raise SystemExit(0)
+
+turn_limit = min(max(int(ARGS.get("turnLimit") or 8), 1), 30)
+turn_offset = max(int(ARGS.get("turnOffset") or 0), 0)
+include_tools = bool(ARGS.get("includeToolCalls"))
+max_chars = min(max(int(ARGS.get("maxCharsPerItem") or 2000), 200), 12000)
+query = str(ARGS.get("query") or "").strip().lower()
+
+DELEG_RE = re.compile(
+    r"^<codex_delegation>\\s*<source_thread_id>([^<]*)</source_thread_id>\\s*(?:<source_orbit_id>([^<]*)</source_orbit_id>\\s*)?<input>([\\s\\S]*)</input>\\s*</codex_delegation>$"
+)
+LEGACY_RE = re.compile(r"^\\[Message from thread ([^\\]\\s]+)\\]\\r?\\n([\\s\\S]*)$")
+
+def unesc(s):
+    return s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+def parse_deleg(s):
+    if not isinstance(s, str):
+        return None
+    m = DELEG_RE.match(s.strip())
+    if not m or "<" in m.group(3):
+        return None
+    return (unesc(m.group(1)).strip() or None, unesc(m.group(3)))
+
+def parse_legacy(s):
+    if not isinstance(s, str):
+        return None
+    m = LEGACY_RE.match(s)
+    return (m.group(1), m.group(2)) if m else None
+
+def trunc(s, n):
+    if not s:
+        return ""
+    return s if len(s) <= n else s[:n] + "…"
+
+def is_ambient(role, t):
+    if role != "user":
+        return False
+    ts = t.strip()
+    return (
+        ts.startswith("<environment_context>")
+        or ts.startswith("<permissions instructions>")
+        or ts.startswith("<collaboration_mode>")
+        or ts.startswith("<turn_aborted>")
+        or ts.startswith("# AGENTS.md instructions for ")
+    )
+
+def extract_text(payload):
+    c = payload.get("content")
+    if isinstance(c, str):
+        return c
+    if not isinstance(c, list):
+        return ""
+    parts = []
+    for it in c:
+        if isinstance(it, dict):
+            if isinstance(it.get("text"), str):
+                parts.append(it["text"])
+            elif isinstance(it.get("input_text"), str):
+                parts.append(it["input_text"])
+    return "\\n".join(parts)
+
+cwd = ""
+status = "idle"
+own_tid = None
+call_ids = set()
+turns = []
+current = None
+
+def ensure_turn(turn_id=None):
+    global current
+    if current is None:
+        current = {"turnId": turn_id, "items": []}
+        turns.append(current)
+    return current
+
 size = os.path.getsize(rollout)
 with open(rollout, "rb") as fh:
-    if size > 2 * 1024 * 1024:
-        fh.seek(size - 2 * 1024 * 1024)
-        fh.readline()
-    raw = fh.read().decode("utf-8", errors="replace")
-print(MARKER + json.dumps({"found": True, "meta": meta, "raw": raw, "rolloutMtime": os.path.getmtime(rollout)}, ensure_ascii=False))
+    for raw_line in fh:
+        if not raw_line.strip():
+            continue
+        if (
+            b'"session_meta"' not in raw_line
+            and b'"task_started"' not in raw_line
+            and b'"task_complete"' not in raw_line
+            and b'"turn_aborted"' not in raw_line
+        ):
+            if b'"response_item"' not in raw_line:
+                continue
+            if b'"message"' not in raw_line and b"send_message_to_thread" not in raw_line:
+                if not include_tools or (
+                    b'"function_call"' not in raw_line
+                    and b'"custom_tool_call"' not in raw_line
+                    and b'"function_call_output"' not in raw_line
+                    and b'"custom_tool_call_output"' not in raw_line
+                ):
+                    continue
+        try:
+            obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+        tp = obj.get("type")
+        pl = obj.get("payload") or {}
+        if tp == "session_meta":
+            if isinstance(pl.get("cwd"), str) and pl["cwd"]:
+                cwd = pl["cwd"]
+            if isinstance(pl.get("id"), str) and pl["id"]:
+                own_tid = pl["id"]
+        elif tp == "event_msg":
+            pt = pl.get("type")
+            if pt == "task_started":
+                status = "running"
+                current = {"turnId": pl.get("turn_id") or None, "items": []}
+                turns.append(current)
+            elif pt in ("task_complete", "turn_aborted"):
+                status = "idle"
+        elif tp == "response_item":
+            pt = pl.get("type")
+            if pt == "message":
+                role = str(pl.get("role") or "")
+                if role not in ("user", "assistant"):
+                    continue
+                msg_text = extract_text(pl).strip()
+                if not msg_text or is_ambient(role, msg_text):
+                    continue
+                t = ensure_turn()
+                deleg = (parse_deleg(msg_text) or parse_legacy(msg_text)) if role == "user" else None
+                if deleg:
+                    t["items"].append({"role": role, "fromThreadId": deleg[0], "text": trunc(deleg[1].strip(), max_chars)})
+                else:
+                    t["items"].append({"role": role, "text": trunc(msg_text, max_chars)})
+            elif (
+                pt in ("function_call_output", "custom_tool_call_output")
+                and pl.get("name") == "send_message_to_thread"
+                and isinstance(pl.get("output"), str)
+                and parse_deleg(pl.get("output")) is not None
+                and pl.get("call_id") not in call_ids
+            ):
+                deleg = parse_deleg(pl.get("output"))
+                is_own = (not deleg[0]) or (deleg[0] == own_tid)
+                if is_own:
+                    if include_tools:
+                        ensure_turn()["items"].append({"role": "tool_output", "output": trunc(deleg[1].strip(), max_chars)})
+                else:
+                    ensure_turn()["items"].append({"role": "user", "fromThreadId": deleg[0], "text": trunc(deleg[1].strip(), max_chars)})
+            elif pt in ("function_call", "custom_tool_call"):
+                if pl.get("name") == "send_message_to_thread" and pl.get("call_id"):
+                    call_ids.add(pl.get("call_id"))
+                if not include_tools:
+                    continue
+                a_val = pl.get("arguments")
+                if not isinstance(a_val, str):
+                    a_val = pl.get("input") if isinstance(pl.get("input"), str) else json.dumps(pl.get("arguments") if pl.get("arguments") is not None else pl.get("input", ""), ensure_ascii=False)
+                ensure_turn()["items"].append({"role": "tool_call", "name": pl.get("name") or "", "arguments": trunc(a_val, max_chars)})
+            elif include_tools and pt in ("function_call_output", "custom_tool_call_output"):
+                out_v = pl.get("output")
+                out_s = out_v if isinstance(out_v, str) else json.dumps(out_v if out_v is not None else "", ensure_ascii=False)
+                ensure_turn()["items"].append({"role": "tool_output", "output": trunc(out_s, max_chars)})
+
+non_empty = [t for t in turns if t["items"]]
+pool = non_empty
+matched_turns = None
+if query:
+    pool = []
+    for t in non_empty:
+        for it in t["items"]:
+            hay = "\\n".join([str(it.get("text") or ""), str(it.get("name") or ""), str(it.get("arguments") or ""), str(it.get("output") or "")]).lower()
+            if query in hay:
+                pool.append(t)
+                break
+    matched_turns = len(pool)
+
+end_idx = max(0, len(pool) - turn_offset)
+start_idx = max(0, end_idx - turn_limit)
+sliced = pool[start_idx:end_idx]
+
+res_obj = {
+    "found": True,
+    "parsed": True,
+    "meta": meta,
+    "cwd": cwd,
+    "status": status,
+    "totalTurns": len(non_empty),
+    "turns": sliced,
+    "rolloutMtime": os.path.getmtime(rollout),
+    "rolloutBytes": size,
+}
+if matched_turns is not None:
+    res_obj["matchedTurns"] = matched_turns
+print(MARKER + json.dumps(res_obj, ensure_ascii=False))
 `;
 
 const REMOTE_SEND_APP_SERVER_PY = `
@@ -1305,33 +1567,21 @@ async function handleListThreads(args = {}) {
   };
 }
 
-function readLocalThreadPayload(threadId, turnLimit, includeToolCalls, maxCharsPerItem) {
+function readLocalThreadPayload(threadId, turnLimit, includeToolCalls, maxCharsPerItem, opts = {}) {
   const row = findLocalThread(threadId);
   if (!row) return null;
-  let raw = "";
   const rolloutPath = row.rolloutPath && fs.existsSync(row.rolloutPath) ? row.rolloutPath : scanLocalRolloutFile(codexDir(), threadId);
-  if (rolloutPath && fs.existsSync(rolloutPath)) {
-    const stat = fs.statSync(rolloutPath);
-    if (stat.size > 2 * 1024 * 1024) {
-      const fd = fs.openSync(rolloutPath, "r");
-      try {
-        const buf = Buffer.allocUnsafe(2 * 1024 * 1024);
-        fs.readSync(fd, buf, 0, buf.length, stat.size - buf.length);
-        const str = buf.toString("utf8");
-        const nl = str.indexOf("\n");
-        raw = nl >= 0 ? str.slice(nl + 1) : str;
-      } finally {
-        fs.closeSync(fd);
-      }
-    } else {
-      raw = fs.readFileSync(rolloutPath, "utf8");
-    }
-  }
-  const parsed = parseRolloutTurns(raw, turnLimit, includeToolCalls, maxCharsPerItem);
+  let parsed = { cwd: "", status: "idle", totalTurns: 0, turns: [] };
   let mtimeMs = 0;
-  try {
-    if (rolloutPath) mtimeMs = fs.statSync(rolloutPath).mtimeMs;
-  } catch {}
+  let rolloutBytes = 0;
+  if (rolloutPath && fs.existsSync(rolloutPath)) {
+    try {
+      const stat = fs.statSync(rolloutPath);
+      mtimeMs = stat.mtimeMs;
+      rolloutBytes = stat.size;
+    } catch {}
+    parsed = parseRolloutFileStreaming(rolloutPath, turnLimit, includeToolCalls, maxCharsPerItem, opts);
+  }
   parsed.status = applyStaleness(parsed.status, mtimeMs);
   return {
     threadId: row.id,
@@ -1342,15 +1592,32 @@ function readLocalThreadPayload(threadId, turnLimit, includeToolCalls, maxCharsP
     status: parsed.status,
     updatedAt: row.updatedAt,
     totalTurns: parsed.totalTurns,
+    ...(parsed.matchedTurns !== undefined ? { matchedTurns: parsed.matchedTurns } : {}),
+    rolloutBytes,
     turns: parsed.turns,
   };
 }
 
-async function readRemoteThreadPayload(host, threadId, turnLimit, includeToolCalls, maxCharsPerItem) {
-  const res = await runRemotePython(host, REMOTE_READ_THREAD_PY, { threadId });
+async function readRemoteThreadPayload(host, threadId, turnLimit, includeToolCalls, maxCharsPerItem, opts = {}) {
+  const res = await runRemotePython(host, REMOTE_READ_THREAD_PY, {
+    threadId,
+    turnLimit,
+    includeToolCalls,
+    maxCharsPerItem,
+    query: opts.query || "",
+    turnOffset: opts.turnOffset || 0,
+  });
   if (!res?.found) return null;
   const meta = res.meta || {};
-  const parsed = parseRolloutTurns(res.raw || "", turnLimit, includeToolCalls, maxCharsPerItem);
+  const parsed = res.parsed
+    ? {
+        cwd: res.cwd || "",
+        status: res.status || "idle",
+        totalTurns: Number(res.totalTurns || 0),
+        ...(res.matchedTurns !== undefined ? { matchedTurns: Number(res.matchedTurns) } : {}),
+        turns: Array.isArray(res.turns) ? res.turns : [],
+      }
+    : parseRolloutTurns(res.raw || "", turnLimit, includeToolCalls, maxCharsPerItem, opts);
   parsed.status = applyStaleness(parsed.status, Number(res.rolloutMtime || 0) * 1000);
   return {
     threadId,
@@ -1361,6 +1628,8 @@ async function readRemoteThreadPayload(host, threadId, turnLimit, includeToolCal
     status: parsed.status,
     updatedAt: Number(meta.updatedAt || 0),
     totalTurns: parsed.totalTurns,
+    ...(parsed.matchedTurns !== undefined ? { matchedTurns: parsed.matchedTurns } : {}),
+    ...(res.rolloutBytes !== undefined ? { rolloutBytes: Number(res.rolloutBytes) } : {}),
     turns: parsed.turns,
   };
 }
@@ -1369,20 +1638,25 @@ async function handleReadThread(args = {}) {
   const threadId = String(args.threadId || "").trim();
   if (!threadId) throw new Error("threadId is required");
   const turnLimit = Math.min(Math.max(Number(args.turnLimit) || 8, 1), 30);
+  const turnOffset = Math.max(Number(args.turnOffset) || 0, 0);
+  const query = typeof args.query === "string" ? args.query.trim() : "";
   const includeToolCalls = Boolean(args.includeToolCalls);
   const maxCharsPerItem = Math.min(Math.max(Number(args.maxCharsPerItem) || 2000, 200), 12000);
+  const opts = { query, turnOffset };
   const target = resolveHostByHint(args.hostId);
 
   if (!target || target.kind === "local") {
-    const local = readLocalThreadPayload(threadId, turnLimit, includeToolCalls, maxCharsPerItem);
+    const local = readLocalThreadPayload(threadId, turnLimit, includeToolCalls, maxCharsPerItem, opts);
     if (local) return local;
-    if (target?.kind === "local") throw new Error(`Local thread not found: ${threadId}`);
+    // Note: Codex Desktop `@thread` mentions on remote chats pass hostId="local"
+    // meaning the user's Desktop machine (e.g. Mac). If not found on this gateway
+    // host, fall through and search configured remote hosts instead of failing.
   }
 
   const remoteHosts = target?.kind === "remote" ? [target.host] : discoverRemoteHosts();
   for (const host of remoteHosts) {
     try {
-      const remote = await readRemoteThreadPayload(host, threadId, turnLimit, includeToolCalls, maxCharsPerItem);
+      const remote = await readRemoteThreadPayload(host, threadId, turnLimit, includeToolCalls, maxCharsPerItem, opts);
       if (remote) return remote;
     } catch {}
   }
@@ -1461,12 +1735,15 @@ async function handleSendMessage(args = {}) {
     if (local) {
       resolvedHost = { kind: "local" };
       cwd = local.cwd || "";
+    } else if (resolvedHost?.kind === "local") {
+      // Allow fallback to remote hosts when Codex Desktop `@` mention passes hostId="local"
+      resolvedHost = null;
     }
   }
   if (!resolvedHost) {
     for (const host of discoverRemoteHosts()) {
       try {
-        const res = await runRemotePython(host, REMOTE_READ_THREAD_PY, { threadId });
+        const res = await runRemotePython(host, REMOTE_READ_THREAD_PY, { threadId, metaOnly: true });
         if (res?.found) {
           resolvedHost = { kind: "remote", host };
           cwd = res.meta?.cwd || "";
@@ -1671,13 +1948,15 @@ const pluginDefinition = () => ({
     },
     read_thread: {
       description:
-        "Read recent conversation turns and running status of any local or remote Codex thread directly from its rollout JSONL.",
+        "Read conversation turns and running status of any local or remote Codex thread directly from its full rollout JSONL (supports keyword search via `query` and backward pagination via `turnOffset`).",
       args: {
         type: "object",
         properties: {
           threadId: { type: "string", description: "Target Codex thread ID." },
-          hostId: { type: "string", description: "Optional host hint ('local' or remote hostId/alias)." },
-          turnLimit: { type: "integer", description: "Number of recent turns to return (1-30, default 8)." },
+          hostId: { type: "string", description: "Optional host hint ('local' or remote hostId/alias). If 'local' is not found on this gateway host, remote hosts are searched automatically." },
+          turnLimit: { type: "integer", description: "Number of turns to return (1-30, default 8)." },
+          turnOffset: { type: "integer", description: "Optional number of most-recent turns to skip for backward pagination (default 0)." },
+          query: { type: "string", description: "Optional case-insensitive keyword to filter matching turns across the entire thread history." },
           includeToolCalls: { type: "boolean", description: "Include tool calls and outputs (default false)." },
           maxCharsPerItem: { type: "integer", description: "Max characters per message item (default 2000)." },
         },
